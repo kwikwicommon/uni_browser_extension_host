@@ -14,10 +14,10 @@ import 'package:uni_browser_extension_host/src/storage.dart';
 import 'package:uni_browser_extension_host/src/types.dart';
 
 class _ClientState {
-  _ClientState({required this.socket, this.origin});
+  _ClientState({required this.socket, required this.origin});
 
   final WebSocket socket;
-  final String? origin;
+  final String origin;
   ConnectedExtension? extension;
   bool authenticated = false;
 }
@@ -41,25 +41,30 @@ class LocalAppBridgeHost extends ChangeNotifier {
     required LocalAppBridgeHostConfig config,
     required LocalAppBridgeStorage storage,
     Random? random,
+    DateTime Function()? now,
     this.onAuthenticated,
   }) : _config = config,
        _storage = storage,
-       _random = random ?? Random.secure();
+       _random = random ?? Random.secure(),
+       _now = now ?? DateTime.now;
 
   static const Duration _challengeTtl = Duration(minutes: 5);
-  static const Duration _pairingCodeTtl = Duration(minutes: 10);
   static const int _maxAuthAttemptsPerWindow = 8;
   static const String _serverIdKey = 'server_id';
   static const String _publicKeyFingerprintKey = 'public_key_fingerprint';
   static const String _allowedChromeIdsKey = 'native_host_allowed_chrome_ids';
+  static final RegExp _invalidServerProofNonceCharacter = RegExp(r'[^0-9a-f]');
 
   final LocalAppBridgeHostConfig _config;
   final LocalAppBridgeStorage _storage;
   final Random _random;
+  final DateTime Function() _now;
   LocalAppBridgeAuthenticatedCallback? onAuthenticated;
-  final Map<String, LocalAppBridgeHandler> _handlers = <String, LocalAppBridgeHandler>{};
+  final Map<String, LocalAppBridgeHandler> _handlers =
+      <String, LocalAppBridgeHandler>{};
   final Map<WebSocket, _ClientState> _clients = <WebSocket, _ClientState>{};
-  final Map<String, _IssuedChallenge> _authChallenges = <String, _IssuedChallenge>{};
+  final Map<String, _IssuedChallenge> _authChallenges =
+      <String, _IssuedChallenge>{};
   final Map<String, _RateWindow> _authRateWindows = <String, _RateWindow>{};
 
   HttpServer? _server;
@@ -67,12 +72,24 @@ class LocalAppBridgeHost extends ChangeNotifier {
   bool _isInitialized = false;
   bool _isDisposed = false;
   int _clientSerial = 0;
-  String? _pairingCode;
-  DateTime? _pairingCodeExpiresAt;
-  bool _pairingAuthorized = false;
+  String? _registrationCode;
+  DateTime? _pairingAuthorizationExpiresAt;
+  Timer? _pairingAuthorizationTimer;
   Future<void> _pairingLock = Future<void>.value();
   String? _serverId;
   String? _publicKeyFingerprint;
+  final Set<String> _dynamicTrustedContentFingerprints = <String>{};
+  List<String> _additionalSupportedFeatures = const [];
+
+  void setTrustedContentFingerprints(Iterable<String> fingerprints) {
+    _dynamicTrustedContentFingerprints
+      ..clear()
+      ..addAll(
+        fingerprints
+            .map((value) => value.trim().toLowerCase())
+            .where((value) => value.isNotEmpty),
+      );
+  }
 
   LocalAppBridgeStatus get status => _status;
   bool get isConnected => _status.isConnected;
@@ -80,8 +97,18 @@ class LocalAppBridgeHost extends ChangeNotifier {
   bool get isDisposed => _isDisposed;
   int? get serverPort => _status.serverPort;
   String? get pairingCode => _status.pairingCode;
+
+  /// Private one-time code for the application's settings UI.
+  String? get activeRegistrationCode {
+    final expiresAt = _pairingAuthorizationExpiresAt;
+    return expiresAt != null && _now().isBefore(expiresAt)
+        ? _registrationCode
+        : null;
+  }
+
   String get nativeHostName =>
-      _config.nativeHostName ?? defaultLocalAppBridgeNativeHostName(_config.appId);
+      _config.nativeHostName ??
+      defaultLocalAppBridgeNativeHostName(_config.appId);
 
   File get nativeHostStateFile => localAppBridgeNativeHostStateFile(
     _config.appId,
@@ -90,11 +117,21 @@ class LocalAppBridgeHost extends ChangeNotifier {
   );
 
   List<String> get supportedFeatures {
-    final features = <String>[..._config.supportedFeatures];
+    final features = <String>[
+      ..._config.supportedFeatures,
+      ..._additionalSupportedFeatures,
+    ];
     if (_config.nativeMessagingEnabled) {
       features.add(kLocalAppBridgeFeatureNativeMessaging);
     }
     return normalizeLocalAppBridgeFeatures(features);
+  }
+
+  void setAdditionalSupportedFeatures(Iterable<String> features) {
+    final next = normalizeLocalAppBridgeFeatures(features);
+    if (listEquals(next, _additionalSupportedFeatures)) return;
+    _additionalSupportedFeatures = next;
+    notifyListeners();
   }
 
   List<ConnectedExtension> get connectedExtensions => _clients.values
@@ -126,6 +163,31 @@ class LocalAppBridgeHost extends ChangeNotifier {
     return count;
   }
 
+  /// Sends a message only to the matching currently authenticated client.
+  bool sendToAuthenticatedClient(
+    String clientId,
+    Map<String, Object?> message,
+  ) {
+    for (final client in _clients.values) {
+      if (client.authenticated &&
+          client.extension?.clientId == clientId &&
+          client.socket.readyState == WebSocket.open) {
+        _send(client.socket, message);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  List<String> _extensionSupportedFeatures(Object? value) {
+    if (value is! List ||
+        value.length > 64 ||
+        value.any((feature) => feature is! String || feature.length > 128)) {
+      return const <String>[];
+    }
+    return List<String>.unmodifiable(value.cast<String>());
+  }
+
   Future<void> start() async {
     if (_isInitialized && _server != null) {
       return;
@@ -141,7 +203,10 @@ class LocalAppBridgeHost extends ChangeNotifier {
     _issueChallenge();
     for (var port = _config.portStart; port <= _config.portEnd; port++) {
       try {
-        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+        final server = await HttpServer.bind(
+          InternetAddress.loopbackIPv4,
+          port,
+        );
         _server = server;
         _isInitialized = true;
         server.listen(_onHttp);
@@ -173,6 +238,7 @@ class LocalAppBridgeHost extends ChangeNotifier {
   Future<void> stop() async {
     _isDisposed = true;
     _isInitialized = false;
+    _clearPairingAuthorization();
     final server = _server;
     _server = null;
     final sockets = _clients.keys.toList(growable: false);
@@ -192,31 +258,57 @@ class LocalAppBridgeHost extends ChangeNotifier {
   }
 
   String issuePairingCode() {
-    final bytes = List<int>.generate(4, (_) => _random.nextInt(256));
-    _pairingCode = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
-    _pairingCodeExpiresAt = DateTime.now().toUtc().add(_pairingCodeTtl);
-    _pairingAuthorized = true;
-    _publish(_status.copyWith(pairingCode: _computeDisplayedPairingCode()));
-    return _pairingCode!;
+    final bytes = List<int>.generate(8, (_) => _random.nextInt(256));
+    final code = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
+    _openPairingAuthorization(code);
+    return code;
   }
 
-  void authorizeNextPairing() {
-    _pairingAuthorized = true;
+  /// Allows the next code-less registration for an explicitly opted-in flow.
+  void authorizeNextPairing() => _openPairingAuthorization(null);
+
+  void _openPairingAuthorization(String? code) {
+    _pairingAuthorizationTimer?.cancel();
+    _registrationCode = code;
+    _pairingAuthorizationExpiresAt = _now().add(
+      _config.pairingAuthorizationTtl,
+    );
+    _pairingAuthorizationTimer = Timer(
+      _config.pairingAuthorizationTtl,
+      _clearPairingAuthorization,
+    );
+    notifyListeners();
+  }
+
+  void _clearPairingAuthorization() {
+    final hadRegistrationCode = _registrationCode != null;
+    _pairingAuthorizationTimer?.cancel();
+    _pairingAuthorizationTimer = null;
+    _registrationCode = null;
+    _pairingAuthorizationExpiresAt = null;
+    if (hadRegistrationCode) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _pairingAuthorizationTimer?.cancel();
+    super.dispose();
   }
 
   Future<void> resetForTesting() async {
     await stop();
     _authChallenges.clear();
     _authRateWindows.clear();
-    _pairingCode = null;
-    _pairingCodeExpiresAt = null;
-    _pairingAuthorized = false;
     _clientSerial = 0;
     _isDisposed = false;
   }
 
   Future<void> _ensureIdentity() async {
-    _serverId = await _readOrCreateIdentity(_config.identityPrefix + _serverIdKey);
+    _serverId = await _readOrCreateIdentity(
+      _config.identityPrefix + _serverIdKey,
+    );
     _publicKeyFingerprint = await _readOrCreateIdentity(
       _config.identityPrefix + _publicKeyFingerprintKey,
     );
@@ -228,7 +320,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
       return stored.trim();
     }
     final bytes = List<int>.generate(32, (_) => _random.nextInt(256));
-    final value = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+    final value = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
     await _storage.write(key, value);
     return value;
   }
@@ -243,11 +337,14 @@ class LocalAppBridgeHost extends ChangeNotifier {
     }
     if (WebSocketTransformer.isUpgradeRequest(request) && path == '/ws') {
       final origin = request.headers.value('origin');
-      if (!_originAllowed(origin)) {
+      if (origin == null || !_isExtensionOrigin(origin)) {
         request.response.statusCode = HttpStatus.forbidden;
         request.response.headers.contentType = ContentType.json;
         final bytes = utf8.encode(
-          jsonEncode(<String, Object?>{'success': false, 'error': 'origin_rejected'}),
+          jsonEncode(<String, Object?>{
+            'success': false,
+            'error': 'origin_rejected',
+          }),
         );
         request.response.contentLength = bytes.length;
         request.response.add(bytes);
@@ -350,7 +447,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
     final type = message['type']?.toString() ?? '';
     final id = message['id']?.toString() ?? '';
     final data = message['data'];
-    final payload = data is Map ? Map<String, dynamic>.from(data) : <String, dynamic>{};
+    final payload = data is Map
+        ? Map<String, dynamic>.from(data)
+        : <String, dynamic>{};
     final client = _clients[socket];
     if (client == null) {
       return;
@@ -359,9 +458,17 @@ class LocalAppBridgeHost extends ChangeNotifier {
       case kLocalAppBridgeMessageAuth:
         await _handleAuth(client, id, payload);
       case kLocalAppBridgeMessagePing:
-        _reply(socket, id, const LocalAppBridgeReply(success: true, data: <String, Object?>{
-          'status': 'ok',
-        }));
+        if (!_requireAuth(client, socket, id)) {
+          return;
+        }
+        _reply(
+          socket,
+          id,
+          const LocalAppBridgeReply(
+            success: true,
+            data: <String, Object?>{'status': 'ok'},
+          ),
+        );
       case kLocalAppBridgeMessageStatus:
         if (!_requireAuth(client, socket, id)) {
           return;
@@ -424,20 +531,63 @@ class LocalAppBridgeHost extends ChangeNotifier {
     final extensionUuid = payload['extension_uuid']?.toString().trim() ?? '';
     final response = payload['response']?.toString().trim() ?? '';
     final authMode = payload['auth_mode']?.toString().trim() ?? '';
-    if (extensionId.isEmpty || extensionUuid.isEmpty || response.isEmpty) {
-      _replyAuth(client.socket, id, authenticated: false, error: 'invalid_auth');
+    final serverProofNonce = payload['server_proof_nonce'];
+    final serverProofRequested =
+        authMode == 'reconnect' && payload.containsKey('server_proof_nonce');
+    if (extensionId.isEmpty ||
+        extensionUuid.isEmpty ||
+        response.isEmpty ||
+        (authMode != 'register' && authMode != 'reconnect') ||
+        (serverProofRequested &&
+            (serverProofNonce is! String ||
+                serverProofNonce.length != 64 ||
+                _invalidServerProofNonceCharacter.hasMatch(
+                  serverProofNonce,
+                )))) {
+      _replyAuth(
+        client.socket,
+        id,
+        authenticated: false,
+        error: 'invalid_auth',
+      );
       return;
     }
     if (!_allowAuthAttempt('$extensionId:$extensionUuid')) {
-      _replyAuth(client.socket, id, authenticated: false, error: 'rate_limited');
+      _replyAuth(
+        client.socket,
+        id,
+        authenticated: false,
+        error: 'rate_limited',
+      );
       return;
     }
-    if (!_identityMatchesOrigin(client.origin, extensionId)) {
-      _replyAuth(client.socket, id, authenticated: false, error: 'origin_rejected');
+    final origin = Uri.parse(client.origin);
+    // Firefox assigns an internal UUID to moz-extension origins. Its runtime ID
+    // is the add-on ID, which remains part of the signed message.
+    final usesFirefoxOrigin = origin.scheme == 'moz-extension';
+    if (!usesFirefoxOrigin && origin.host != extensionId) {
+      _replyAuth(
+        client.socket,
+        id,
+        authenticated: false,
+        error: 'origin_rejected',
+      );
       return;
     }
     await _runSerializedPairing(() async {
       final stored = await _readPairingRecord(extensionUuid);
+      final storedOrigin = stored?['origin'];
+      if (stored != null &&
+          (stored['extensionId'] != extensionId ||
+              (storedOrigin != null && storedOrigin != origin.toString()))) {
+        _replyAuth(
+          client.socket,
+          id,
+          authenticated: false,
+          error: 'origin_rejected',
+        );
+        return;
+      }
       final token = authMode == 'register'
           ? payload['token']?.toString() ?? ''
           : stored?['token'] ?? '';
@@ -459,20 +609,31 @@ class LocalAppBridgeHost extends ChangeNotifier {
         identity: identity,
       );
       if (matchedChallenge == null) {
-        _replyAuth(client.socket, id, authenticated: false, error: 'auth_rejected');
+        _replyAuth(
+          client.socket,
+          id,
+          authenticated: false,
+          error: 'auth_rejected',
+        );
         return;
       }
       if (authMode == 'register') {
-        final allowed = _consumePairingAuthorization(
-          payload['pairing_code']?.toString().trim() ?? '',
-        );
+        final pairingCode = payload['pairing_code']?.toString().trim() ?? '';
         if (stored != null && stored['token'] != token) {
           final previousToken = payload['previous_token']?.toString() ?? '';
-          if (previousToken != stored['token'] && !allowed) {
-            _replyAuth(client.socket, id, authenticated: false, error: 'reauth_required');
+          if (previousToken != stored['token'] &&
+              !_consumePairingAuthorization(pairingCode)) {
+            _replyAuth(
+              client.socket,
+              id,
+              authenticated: false,
+              error: 'reauth_required',
+            );
             return;
           }
-        } else if (stored == null && !allowed) {
+        } else if (stored == null &&
+            !_consumePairingAuthorization(pairingCode) &&
+            !_canAutomaticallyPair(payload)) {
           _replyAuth(
             client.socket,
             id,
@@ -481,7 +642,38 @@ class LocalAppBridgeHost extends ChangeNotifier {
           );
           return;
         }
-        await _writePairingToken(extensionUuid, token, extensionId);
+      }
+      if (authMode == 'register' ||
+          (usesFirefoxOrigin && storedOrigin == null)) {
+        // Bind older Firefox records after verifying possession of their token.
+        await _writePairingToken(extensionUuid, token, extensionId, origin);
+      }
+      String? serverProof;
+      if (serverProofRequested && serverProofNonce is String) {
+        final serverId = _serverId;
+        final publicKeyFingerprint = _publicKeyFingerprint;
+        final listeningPort = _listeningPort;
+        if (_clients[client.socket] != client ||
+            serverId == null ||
+            publicKeyFingerprint == null ||
+            listeningPort == null) {
+          return;
+        }
+        final proofMessage = jsonEncode(<Object>[
+          'local-app-bridge/reconnect-server/v1',
+          matchedChallenge,
+          serverProofNonce,
+          extensionUuid,
+          extensionId,
+          _config.appId,
+          serverId,
+          publicKeyFingerprint,
+          listeningPort,
+        ]);
+        serverProof = Hmac(
+          sha256,
+          utf8.encode(token),
+        ).convert(utf8.encode(proofMessage)).toString();
       }
       client.authenticated = true;
       client.extension = ConnectedExtension(
@@ -491,16 +683,26 @@ class LocalAppBridgeHost extends ChangeNotifier {
         version: payload['version']?.toString() ?? '',
         name: payload['name']?.toString() ?? _config.defaultExtensionName,
         browserName:
-            payload['browser_name']?.toString() ?? payload['browserName']?.toString() ?? 'browser',
+            payload['browser_name']?.toString() ??
+            payload['browserName']?.toString() ??
+            'browser',
         contentFingerprint: payload['content_fingerprint']?.toString() ?? '',
+        supportedFeatures: _extensionSupportedFeatures(
+          payload['supported_features'],
+        ),
       );
       _publishTrustedStatus();
-      _replyAuth(client.socket, id, authenticated: true);
+      _replyAuth(
+        client.socket,
+        id,
+        authenticated: true,
+        serverProof: serverProof,
+      );
       final extension = client.extension;
       if (extension != null) {
         onAuthenticated?.call(extension);
       }
-      await _rememberNativeMessagingOrigin(client.origin ?? extensionId);
+      await _rememberNativeMessagingOrigin(client.origin);
     });
   }
 
@@ -513,8 +715,11 @@ class LocalAppBridgeHost extends ChangeNotifier {
     if (existing != null) {
       client.extension = ConnectedExtension(
         clientId: existing.clientId,
-        extensionUuid: payload['extension_uuid']?.toString() ?? existing.extensionUuid,
-        extensionId: payload['extension_id']?.toString() ?? existing.extensionId,
+        supportedFeatures: payload.containsKey('supported_features')
+            ? _extensionSupportedFeatures(payload['supported_features'])
+            : existing.supportedFeatures,
+        extensionUuid: existing.extensionUuid,
+        extensionId: existing.extensionId,
         version: payload['version']?.toString() ?? existing.version,
         name: payload['name']?.toString() ?? existing.name,
         browserName:
@@ -522,7 +727,8 @@ class LocalAppBridgeHost extends ChangeNotifier {
             payload['browserName']?.toString() ??
             existing.browserName,
         contentFingerprint:
-            payload['content_fingerprint']?.toString() ?? existing.contentFingerprint,
+            payload['content_fingerprint']?.toString() ??
+            existing.contentFingerprint,
       );
     }
     _publishTrustedStatus();
@@ -542,6 +748,7 @@ class LocalAppBridgeHost extends ChangeNotifier {
     String id, {
     required bool authenticated,
     String? error,
+    String? serverProof,
   }) {
     _reply(
       socket,
@@ -551,6 +758,7 @@ class LocalAppBridgeHost extends ChangeNotifier {
         data: <String, Object?>{
           'authenticated': authenticated,
           if (error != null) 'reason': error,
+          if (serverProof != null) 'server_proof': serverProof,
         },
         error: error,
       ),
@@ -569,10 +777,37 @@ class LocalAppBridgeHost extends ChangeNotifier {
 
   void _forget(WebSocket socket) {
     _clients.remove(socket);
-    if (authenticatedClientCount == 0) {
-      _pairingAuthorized = true;
-    }
     _publishTrustedStatus();
+  }
+
+  bool _canAutomaticallyPair(Map<String, dynamic> payload) {
+    if (!_config.automaticPairingEnabled) {
+      return false;
+    }
+    final fingerprint = RegExp(r'^[a-f0-9]{64}$', caseSensitive: false);
+    final manifestFingerprint =
+        payload['manifest_fingerprint']?.toString().trim() ?? '';
+    final contentFingerprint =
+        payload['content_fingerprint']?.toString().trim() ?? '';
+    if (!fingerprint.hasMatch(manifestFingerprint) ||
+        !fingerprint.hasMatch(contentFingerprint)) {
+      return false;
+    }
+    final extensionId = payload['extension_id']?.toString().trim() ?? '';
+    if (extensionId.isNotEmpty &&
+        _config.trustedExtensionIds.contains(extensionId)) {
+      return true;
+    }
+    final normalizedContent = contentFingerprint.toLowerCase();
+    if (_dynamicTrustedContentFingerprints.contains(normalizedContent)) {
+      return true;
+    }
+    for (final configured in _config.trustedContentFingerprints) {
+      if (configured.trim().toLowerCase() == normalizedContent) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void _publishTrustedStatus() {
@@ -609,7 +844,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
   String _issueChallenge({String identity = ''}) {
     _pruneChallenges();
     final bytes = List<int>.generate(32, (_) => _random.nextInt(256));
-    final challenge = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+    final challenge = bytes
+        .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+        .join();
     _authChallenges[challenge] = _IssuedChallenge(
       issuedAt: DateTime.now().toUtc(),
       identity: identity,
@@ -619,7 +856,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
 
   void _pruneChallenges() {
     final cutoff = DateTime.now().toUtc().subtract(_challengeTtl);
-    _authChallenges.removeWhere((_, issued) => issued.issuedAt.isBefore(cutoff));
+    _authChallenges.removeWhere(
+      (_, issued) => issued.issuedAt.isBefore(cutoff),
+    );
   }
 
   String? _matchChallenge({
@@ -633,7 +872,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
     final expectedResponse = response.toLowerCase();
     for (final challenge in _authChallenges.keys.toList(growable: false)) {
       final issued = _authChallenges[challenge];
-      if (issued != null && issued.identity.isNotEmpty && issued.identity != identity) {
+      if (issued != null &&
+          issued.identity.isNotEmpty &&
+          issued.identity != identity) {
         continue;
       }
       final expected = _hmacHex(
@@ -657,7 +898,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
     required String extensionId,
   }) {
     final hmac = Hmac(sha256, utf8.encode(token));
-    return hmac.convert(utf8.encode('$challenge:$extensionUuid:$extensionId')).toString();
+    return hmac
+        .convert(utf8.encode('$challenge:$extensionUuid:$extensionId'))
+        .toString();
   }
 
   Future<Map<String, String>?> _readPairingRecord(String extensionUuid) async {
@@ -675,6 +918,7 @@ class LocalAppBridgeHost extends ChangeNotifier {
         return <String, String>{
           'token': token,
           'extensionId': decoded['extensionId']?.toString() ?? '',
+          if (decoded['origin'] case final String origin) 'origin': origin,
         };
       }
     } catch (_) {}
@@ -682,32 +926,18 @@ class LocalAppBridgeHost extends ChangeNotifier {
   }
 
   bool _isExtensionOrigin(String origin) {
-    final normalized = origin.trim().toLowerCase();
-    return normalized.startsWith('chrome-extension://') ||
-        normalized.startsWith('moz-extension://') ||
-        normalized.startsWith('safari-web-extension://');
-  }
-
-  bool _originAllowed(String? origin) {
-    if (origin == null || origin.trim().isEmpty) {
-      return true;
-    }
-    // Unpacked Chrome IDs change every load. Pairing + HMAC is the real gate.
-    return _isExtensionOrigin(origin);
-  }
-
-  bool _identityMatchesOrigin(String? origin, String extensionId) {
-    if (origin == null || origin.trim().isEmpty) {
-      return true;
-    }
-    if (!_originAllowed(origin)) {
-      return false;
-    }
-    final host = Uri.tryParse(origin)?.host ?? '';
-    if (host.isEmpty) {
-      return true;
-    }
-    return host == extensionId;
+    final uri = Uri.tryParse(origin);
+    return uri != null &&
+        _config.allowedExtensionOriginSchemes.contains(uri.scheme) &&
+        (!_config.restrictChromeExtensionOrigins ||
+            uri.scheme != 'chrome-extension' ||
+            _config.allowedChromeExtensionIds.contains(uri.host)) &&
+        uri.host.isNotEmpty &&
+        uri.userInfo.isEmpty &&
+        !uri.hasPort &&
+        uri.path.isEmpty &&
+        !uri.hasQuery &&
+        !uri.hasFragment;
   }
 
   bool _allowAuthAttempt(String key) {
@@ -722,34 +952,29 @@ class LocalAppBridgeHost extends ChangeNotifier {
   }
 
   bool _consumePairingAuthorization(String pairingCode) {
-    final expected = _pairingCode;
-    final expires = _pairingCodeExpiresAt;
-    final codeValid =
-        expected != null &&
-        expires != null &&
-        DateTime.now().toUtc().isBefore(expires) &&
-        pairingCode.isNotEmpty &&
-        pairingCode == expected;
-    if (codeValid) {
-      _pairingCode = null;
-      _pairingAuthorized = false;
-      return true;
+    final expiresAt = _pairingAuthorizationExpiresAt;
+    if (expiresAt == null || !_now().isBefore(expiresAt)) {
+      return false;
     }
-    if (_pairingAuthorized) {
-      _pairingAuthorized = false;
-      return true;
-    }
-    return false;
+    if (pairingCode.toLowerCase() != (_registrationCode ?? '')) return false;
+    _clearPairingAuthorization();
+    return true;
   }
 
   void _applyCors(HttpRequest request) {
     final origin = request.headers.value('origin');
-    if (origin == null || !_originAllowed(origin)) {
+    if (origin == null || !_isExtensionOrigin(origin)) {
       return;
     }
     request.response.headers.set('Access-Control-Allow-Origin', origin);
-    request.response.headers.set('Access-Control-Allow-Headers', 'content-type, accept');
-    request.response.headers.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    request.response.headers.set(
+      'Access-Control-Allow-Headers',
+      'content-type, accept, x-local-app-extension-origin',
+    );
+    request.response.headers.set(
+      'Access-Control-Allow-Methods',
+      'GET, OPTIONS',
+    );
     request.response.headers.set('Vary', 'Origin');
   }
 
@@ -763,12 +988,14 @@ class LocalAppBridgeHost extends ChangeNotifier {
     String extensionUuid,
     String token,
     String extensionId,
+    Uri origin,
   ) async {
     await _storage.write(
       '${_config.pairingPrefix}$extensionUuid',
       jsonEncode(<String, String>{
         'token': token,
         'extensionId': extensionId,
+        'origin': origin.toString(),
         'updatedAt': DateTime.now().toUtc().toIso8601String(),
       }),
     );
@@ -794,11 +1021,19 @@ class LocalAppBridgeHost extends ChangeNotifier {
           supportedFeatures: supportedFeatures,
         ),
       );
-      if (running && _config.installNativeHost) {
-        await installNativeMessagingHost();
-      }
     } catch (error) {
       debugPrint('Native messaging host sync failed: $error');
+      _publishNativeMessagingStatus(error: 'native_host_state_unavailable');
+      return;
+    }
+    if (running && _config.installNativeHost) {
+      try {
+        await installNativeMessagingHost();
+      } catch (error) {
+        debugPrint('Native messaging host install failed: $error');
+      }
+    } else {
+      _publishNativeMessagingStatus();
     }
   }
 
@@ -808,31 +1043,78 @@ class LocalAppBridgeHost extends ChangeNotifier {
     }
     final allowedChromeIds = <String>{
       ..._config.allowedChromeExtensionIds,
-      ...await _readAllowedChromeIds(),
+      if (!_config.restrictChromeExtensionOrigins)
+        ...await _readAllowedChromeIds(),
     };
+    if (_config.restrictChromeExtensionOrigins && allowedChromeIds.isEmpty) {
+      return;
+    }
     final helperDirectory = nativeHostStateFile.parent;
-    await LocalAppBridgeNativeHostInstaller(
-      homeDirectory: _config.nativeHostHomeDirectory,
-    ).install(
-      manifest: LocalAppBridgeNativeHostManifest(
-        hostName: nativeHostName,
-        executablePath: _config.nativeHostExecutablePath ?? '',
-        description: '${_config.serverName} native messaging host',
-        allowedChromeExtensionIds: allowedChromeIds,
-        allowedFirefoxExtensionIds: _config.allowedFirefoxExtensionIds,
+    final LocalAppBridgeNativeHostInstallResult result;
+    try {
+      result =
+          await LocalAppBridgeNativeHostInstaller(
+            homeDirectory: _config.nativeHostHomeDirectory,
+            browsers: _config.nativeHostBrowsers,
+          ).install(
+            manifest: LocalAppBridgeNativeHostManifest(
+              hostName: nativeHostName,
+              executablePath: _config.nativeHostExecutablePath ?? '',
+              description: '${_config.serverName} native messaging host',
+              allowedChromeExtensionIds: allowedChromeIds,
+              allowedFirefoxExtensionIds: _config.allowedFirefoxExtensionIds,
+            ),
+            helperDirectory: helperDirectory,
+            stateFile: nativeHostStateFile,
+          );
+    } catch (_) {
+      _publishNativeMessagingStatus(
+        error: 'native_host_registration_failed',
+        failedBrowsers: _config.nativeHostBrowsers,
+      );
+      rethrow;
+    }
+    _publishNativeMessagingStatus(
+      error: result.manifestFiles.isEmpty && result.failedBrowsers.isNotEmpty
+          ? 'native_host_registration_failed'
+          : null,
+      failedBrowsers: result.failedBrowsers,
+    );
+    if (result.failedBrowsers.isNotEmpty) {
+      final names = result.failedBrowsers
+          .map((browser) => browser.name)
+          .join(', ');
+      debugPrint('Native messaging registration failed for $names.');
+    }
+  }
+
+  void _publishNativeMessagingStatus({
+    String? error,
+    Set<LocalAppBridgeNativeHostBrowser> failedBrowsers = const {},
+  }) {
+    if (_status.nativeMessagingError == error &&
+        setEquals(_status.nativeMessagingFailedBrowsers, failedBrowsers)) {
+      return;
+    }
+    _publish(
+      _status.copyWith(
+        nativeMessagingError: error,
+        clearNativeMessagingError: error == null,
+        nativeMessagingFailedBrowsers: Set.unmodifiable(failedBrowsers),
       ),
-      helperDirectory: helperDirectory,
-      stateFile: nativeHostStateFile,
     );
   }
 
   Future<void> _rememberNativeMessagingOrigin(String? origin) async {
-    if (!_config.nativeMessagingEnabled) {
+    if (!_config.nativeMessagingEnabled ||
+        _config.restrictChromeExtensionOrigins) {
       return;
     }
     final chromeId =
         chromeExtensionIdFromOrigin(origin) ??
-        chromeExtensionIdFromOrigin(normalizeChromeExtensionOrigin(origin ?? ''));
+        chromeExtensionIdFromOrigin(
+          normalizeChromeExtensionOrigin(origin ?? ''),
+        );
     if (chromeId == null) {
       return;
     }
@@ -840,7 +1122,10 @@ class LocalAppBridgeHost extends ChangeNotifier {
     if (!stored.add(chromeId)) {
       return;
     }
-    await _storage.write(_allowedChromeIdsKey, jsonEncode(stored.toList(growable: false)));
+    await _storage.write(
+      _allowedChromeIdsKey,
+      jsonEncode(stored.toList(growable: false)),
+    );
     if (_config.installNativeHost) {
       try {
         await installNativeMessagingHost();

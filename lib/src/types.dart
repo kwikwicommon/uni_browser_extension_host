@@ -1,3 +1,5 @@
+import 'package:uni_browser_extension_host/src/native_messaging/manifest.dart';
+
 enum LocalAppBridgeConnectionState { idle, connecting, connected, disconnected }
 
 enum LocalAppBridgeTransport { websocket, nativeMessaging }
@@ -22,6 +24,7 @@ class ConnectedExtension {
     required this.name,
     required this.browserName,
     this.contentFingerprint = '',
+    this.supportedFeatures = const <String>[],
     this.transport = LocalAppBridgeTransport.websocket,
   });
 
@@ -32,6 +35,7 @@ class ConnectedExtension {
   final String name;
   final String browserName;
   final String contentFingerprint;
+  final List<String> supportedFeatures;
   final LocalAppBridgeTransport transport;
 
   Map<String, Object?> toJson() {
@@ -43,6 +47,7 @@ class ConnectedExtension {
       'name': name,
       'browserName': browserName,
       'contentFingerprint': contentFingerprint,
+      'supportedFeatures': supportedFeatures,
       'transport': transport.id,
     };
   }
@@ -73,7 +78,9 @@ class LocalAppBridgeReply {
   final Map<String, Object?> data;
   final String? error;
 
-  factory LocalAppBridgeReply.ok([Map<String, Object?> data = const <String, Object?>{}]) {
+  factory LocalAppBridgeReply.ok([
+    Map<String, Object?> data = const <String, Object?>{},
+  ]) {
     return LocalAppBridgeReply(success: true, data: data);
   }
 
@@ -91,14 +98,19 @@ class LocalAppBridgeStatus {
     this.serverPort,
     this.errorMessage,
     this.pairingCode,
+    this.nativeMessagingError,
+    this.nativeMessagingFailedBrowsers = const {},
   });
 
   final LocalAppBridgeConnectionState connectionState;
   final int? serverPort;
   final String? errorMessage;
   final String? pairingCode;
+  final String? nativeMessagingError;
+  final Set<LocalAppBridgeNativeHostBrowser> nativeMessagingFailedBrowsers;
 
-  bool get isConnected => connectionState == LocalAppBridgeConnectionState.connected;
+  bool get isConnected =>
+      connectionState == LocalAppBridgeConnectionState.connected;
 
   LocalAppBridgeStatus copyWith({
     LocalAppBridgeConnectionState? connectionState,
@@ -106,12 +118,20 @@ class LocalAppBridgeStatus {
     String? errorMessage,
     String? pairingCode,
     bool clearError = false,
+    String? nativeMessagingError,
+    bool clearNativeMessagingError = false,
+    Set<LocalAppBridgeNativeHostBrowser>? nativeMessagingFailedBrowsers,
   }) {
     return LocalAppBridgeStatus(
       connectionState: connectionState ?? this.connectionState,
       serverPort: serverPort ?? this.serverPort,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       pairingCode: pairingCode ?? this.pairingCode,
+      nativeMessagingError: clearNativeMessagingError
+          ? null
+          : (nativeMessagingError ?? this.nativeMessagingError),
+      nativeMessagingFailedBrowsers:
+          nativeMessagingFailedBrowsers ?? this.nativeMessagingFailedBrowsers,
     );
   }
 }
@@ -119,4 +139,5 @@ class LocalAppBridgeStatus {
 typedef LocalAppBridgeHandler =
     Future<LocalAppBridgeReply> Function(LocalAppBridgeRequest request);
 
-typedef LocalAppBridgeAuthenticatedCallback = void Function(ConnectedExtension extension);
+typedef LocalAppBridgeAuthenticatedCallback =
+    void Function(ConnectedExtension extension);

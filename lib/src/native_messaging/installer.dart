@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
 import 'package:ffi/ffi.dart';
+import 'package:uni_browser_extension_host/src/native_messaging/atomic_file.dart';
 import 'package:uni_browser_extension_host/src/native_messaging/manifest.dart';
+import 'package:uni_browser_extension_host/src/native_messaging/windows_registry.dart';
 
 typedef LocalAppBridgeProcessRunner =
     Future<ProcessResult> Function(String executable, List<String> arguments);
@@ -11,28 +14,28 @@ class LocalAppBridgeNativeHostInstallResult {
   const LocalAppBridgeNativeHostInstallResult({
     required this.executablePath,
     required this.manifestFiles,
+    this.failedBrowsers = const <LocalAppBridgeNativeHostBrowser>{},
   });
 
   final String executablePath;
   final List<File> manifestFiles;
+  final Set<LocalAppBridgeNativeHostBrowser> failedBrowsers;
 }
 
 class LocalAppBridgeNativeHostInstaller {
   LocalAppBridgeNativeHostInstaller({
     this.homeDirectory,
-    this.browsers = const <LocalAppBridgeNativeHostBrowser>{
-      LocalAppBridgeNativeHostBrowser.chrome,
-      LocalAppBridgeNativeHostBrowser.edge,
-      LocalAppBridgeNativeHostBrowser.chromium,
-      LocalAppBridgeNativeHostBrowser.brave,
-      LocalAppBridgeNativeHostBrowser.firefox,
-    },
+    this.browsers = defaultLocalAppBridgeNativeHostBrowsers,
     LocalAppBridgeProcessRunner? runProcess,
-  }) : _runProcess = runProcess ?? Process.run;
+    bool Function(String registryKey, String manifestPath)? removeWindowsRegistration,
+  }) : _runProcess = runProcess ?? Process.run,
+       _removeWindowsRegistration =
+           removeWindowsRegistration ?? removeWindowsRegistryManifestIfOwned;
 
   final String? homeDirectory;
   final Set<LocalAppBridgeNativeHostBrowser> browsers;
   final LocalAppBridgeProcessRunner _runProcess;
+  final bool Function(String registryKey, String manifestPath) _removeWindowsRegistration;
 
   Future<LocalAppBridgeNativeHostInstallResult> install({
     required LocalAppBridgeNativeHostManifest manifest,
@@ -52,6 +55,7 @@ class LocalAppBridgeNativeHostInstaller {
       allowedFirefoxExtensionIds: manifest.allowedFirefoxExtensionIds,
     );
     final files = <File>[];
+    final failedBrowsers = <LocalAppBridgeNativeHostBrowser>{};
     for (final browser in browsers) {
       try {
         final file = LocalAppBridgeNativeHostPaths.manifestFile(
@@ -63,18 +67,26 @@ class LocalAppBridgeNativeHostInstaller {
         final payload = browser == LocalAppBridgeNativeHostBrowser.firefox
             ? resolved.toFirefoxJson()
             : resolved.toChromeJson();
-        await file.writeAsString(encodeLocalAppBridgeNativeHostManifest(payload));
-        files.add(file);
-        if (Platform.isWindows) {
-          await _registerWindowsHost(browser, resolved.hostName, file);
+        final encoded = encodeLocalAppBridgeNativeHostManifest(payload);
+        if (Platform.isWindows || Platform.isMacOS) {
+          await _withManifestLock(file, () async {
+            await writeFileAtomically(file, encoded);
+            if (Platform.isWindows) {
+              await _registerWindowsHost(browser, resolved.hostName, file);
+            }
+          });
+        } else {
+          await writeFileAtomically(file, encoded);
         }
+        files.add(file);
       } catch (_) {
-        // One browser profile must not block Chrome or the helper.
+        failedBrowsers.add(browser);
       }
     }
     return LocalAppBridgeNativeHostInstallResult(
       executablePath: executablePath,
       manifestFiles: files,
+      failedBrowsers: failedBrowsers,
     );
   }
 
@@ -88,6 +100,99 @@ class LocalAppBridgeNativeHostInstaller {
       if (file.existsSync()) {
         await file.delete();
       }
+    }
+  }
+
+  /// Removes only registrations that still point at the named installation.
+  /// The per-browser lock also covers registrations written during app startup.
+  Future<void> uninstallOwnedWindowsRegistration({
+    required String hostName,
+    required String executablePath,
+  }) async {
+    if (!Platform.isWindows) return;
+    final owner = normalizeWindowsManifestPath(File(executablePath).absolute.path);
+    for (final browser in browsers) {
+      final file = LocalAppBridgeNativeHostPaths.manifestFile(
+        browser: browser,
+        hostName: hostName,
+        home: homeDirectory,
+      ).absolute;
+      if (!await file.exists()) continue;
+      try {
+        await _withManifestLock(file, () async {
+          final decoded = jsonDecode(await file.readAsString());
+          final path = decoded is Map && decoded['name'] == hostName
+              ? decoded['path']
+              : null;
+          if (path is! String || normalizeWindowsManifestPath(path) != owner) {
+            return;
+          }
+          if (_removeWindowsRegistration(
+            LocalAppBridgeNativeHostPaths.windowsRegistryKey(browser, hostName),
+            file.path,
+          )) {
+            await file.delete();
+          }
+        });
+      } on FormatException {
+        // An unreadable manifest cannot establish ownership.
+      } on FileSystemException {
+        // Leave registrations untouched when the manifest cannot be inspected.
+      }
+    }
+  }
+
+  /// Removes user manifests owned by this exact macOS installation path.
+  Future<Set<LocalAppBridgeNativeHostBrowser>> uninstallOwnedMacOSRegistration({
+    required String hostName,
+    required String executablePath,
+  }) async {
+    final failedBrowsers = <LocalAppBridgeNativeHostBrowser>{};
+    if (!Platform.isMacOS) return failedBrowsers;
+    if (!executablePath.startsWith('/')) {
+      throw ArgumentError.value(
+        executablePath,
+        'executablePath',
+        'Expected an absolute path.',
+      );
+    }
+    for (final browser in browsers) {
+      final file = LocalAppBridgeNativeHostPaths.manifestFile(
+        browser: browser,
+        hostName: hostName,
+        home: homeDirectory,
+      ).absolute;
+      try {
+        if (!await file.parent.exists()) continue;
+        await _withManifestLock(file, () async {
+          final type = await FileSystemEntity.type(file.path, followLinks: false);
+          if (type != FileSystemEntityType.file) return;
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map &&
+              decoded['name'] == hostName &&
+              decoded['path'] == executablePath) {
+            await file.delete();
+          }
+        });
+      } on FormatException {
+        // An invalid manifest cannot establish ownership.
+      } on FileSystemException {
+        failedBrowsers.add(browser);
+      }
+    }
+    return failedBrowsers;
+  }
+
+  Future<T> _withManifestLock<T>(
+    File file,
+    Future<T> Function() action,
+  ) async {
+    final lock = await File('${file.path}.lock').open(mode: FileMode.append);
+    try {
+      await lock.lock(FileLock.blockingExclusive, 0, 1);
+      return await action();
+    } finally {
+      await lock.close();
     }
   }
 
@@ -132,19 +237,18 @@ class LocalAppBridgeNativeHostInstaller {
     String hostName,
     File manifestFile,
   ) async {
-    try {
-      await _runProcess('reg', <String>[
-        'add',
-        LocalAppBridgeNativeHostPaths.windowsRegistryKey(browser, hostName),
-        '/ve',
-        '/t',
-        'REG_SZ',
-        '/d',
-        manifestFile.absolute.path,
-        '/f',
-      ]);
-    } catch (_) {
-      // Registry registration is best-effort; the JSON manifest is still written.
+    final result = await _runProcess('reg', <String>[
+      'add',
+      LocalAppBridgeNativeHostPaths.windowsRegistryKey(browser, hostName),
+      '/ve',
+      '/t',
+      'REG_SZ',
+      '/d',
+      manifestFile.absolute.path,
+      '/f',
+    ]);
+    if (result.exitCode != 0) {
+      throw StateError('Native host registry update failed for ${browser.name}.');
     }
   }
 }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:uni_browser_extension_host/src/native_messaging/atomic_file.dart';
 import 'package:uni_browser_extension_host/src/protocol.dart';
 
 class LocalAppBridgeNativeHostState {
@@ -38,8 +39,10 @@ class LocalAppBridgeNativeHostState {
       'port': port,
       'ws_url': wsUrl,
       'wsUrl': wsUrl,
-      'native_host_name': nativeHostName ?? defaultLocalAppBridgeNativeHostName(appId),
-      'nativeHostName': nativeHostName ?? defaultLocalAppBridgeNativeHostName(appId),
+      'native_host_name':
+          nativeHostName ?? defaultLocalAppBridgeNativeHostName(appId),
+      'nativeHostName':
+          nativeHostName ?? defaultLocalAppBridgeNativeHostName(appId),
       'supported_features': supportedFeatures,
       'supportedFeatures': supportedFeatures,
       'updated_at': (updatedAt ?? DateTime.now().toUtc()).toIso8601String(),
@@ -50,13 +53,24 @@ class LocalAppBridgeNativeHostState {
     return LocalAppBridgeNativeHostState(
       running: json['running'] == true,
       appId: json['app_id']?.toString() ?? json['appId']?.toString() ?? '',
-      serverName: json['server_name']?.toString() ?? json['serverName']?.toString() ?? '',
+      serverName:
+          json['server_name']?.toString() ??
+          json['serverName']?.toString() ??
+          '',
       protocolVersion:
-          json['protocol_version']?.toString() ?? json['protocolVersion']?.toString() ?? '',
-      port: json['port'] is int ? json['port'] as int : int.tryParse('${json['port']}'),
+          json['protocol_version']?.toString() ??
+          json['protocolVersion']?.toString() ??
+          '',
+      port: json['port'] is int
+          ? json['port'] as int
+          : int.tryParse('${json['port']}'),
       wsUrl: json['ws_url']?.toString() ?? json['wsUrl']?.toString(),
-      nativeHostName: json['native_host_name']?.toString() ?? json['nativeHostName']?.toString(),
-      supportedFeatures: _stringList(json['supported_features'] ?? json['supportedFeatures']),
+      nativeHostName:
+          json['native_host_name']?.toString() ??
+          json['nativeHostName']?.toString(),
+      supportedFeatures: _stringList(
+        json['supported_features'] ?? json['supportedFeatures'],
+      ),
       updatedAt: DateTime.tryParse(json['updated_at']?.toString() ?? ''),
     );
   }
@@ -66,11 +80,18 @@ List<String> _stringList(Object? value) {
   if (value is! List) {
     return const <String>[];
   }
-  return value.map((item) => item.toString()).where((item) => item.isNotEmpty).toList();
+  return value
+      .map((item) => item.toString())
+      .where((item) => item.isNotEmpty)
+      .toList();
 }
 
 String resolveUnsandboxedHome({String? home}) {
-  final current = home ?? Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'] ?? '';
+  final current =
+      home ??
+      Platform.environment['HOME'] ??
+      Platform.environment['USERPROFILE'] ??
+      '';
   const marker = '/Library/Containers/';
   final index = current.indexOf(marker);
   if (index > 0) {
@@ -95,8 +116,14 @@ String defaultLocalAppBridgeNativeHostStatePath(String appId, {String? home}) {
   return '$resolvedHome/.local/share/$appId/extension-bridge/native-host-state.json';
 }
 
-File localAppBridgeNativeHostStateFile(String appId, {String? path, String? home}) {
-  return File(path ?? defaultLocalAppBridgeNativeHostStatePath(appId, home: home));
+File localAppBridgeNativeHostStateFile(
+  String appId, {
+  String? path,
+  String? home,
+}) {
+  return File(
+    path ?? defaultLocalAppBridgeNativeHostStatePath(appId, home: home),
+  );
 }
 
 Future<void> writeLocalAppBridgeNativeHostState(
@@ -104,10 +131,12 @@ Future<void> writeLocalAppBridgeNativeHostState(
   LocalAppBridgeNativeHostState state,
 ) async {
   await file.parent.create(recursive: true);
-  await file.writeAsString(jsonEncode(state.toJson()));
+  await writeFileAtomically(file, jsonEncode(state.toJson()));
 }
 
-Future<LocalAppBridgeNativeHostState?> readLocalAppBridgeNativeHostState(File file) async {
+Future<LocalAppBridgeNativeHostState?> readLocalAppBridgeNativeHostState(
+  File file,
+) async {
   if (!file.existsSync()) {
     return null;
   }
@@ -116,7 +145,9 @@ Future<LocalAppBridgeNativeHostState?> readLocalAppBridgeNativeHostState(File fi
     if (decoded is! Map) {
       return null;
     }
-    return LocalAppBridgeNativeHostState.fromJson(Map<String, dynamic>.from(decoded));
+    return LocalAppBridgeNativeHostState.fromJson(
+      Map<String, dynamic>.from(decoded),
+    );
   } catch (_) {
     return null;
   }

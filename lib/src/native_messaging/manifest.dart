@@ -5,6 +5,14 @@ import 'package:uni_browser_extension_host/src/native_messaging/state.dart';
 
 enum LocalAppBridgeNativeHostBrowser { chrome, chromeCanary, chromium, edge, brave, firefox }
 
+const defaultLocalAppBridgeNativeHostBrowsers = <LocalAppBridgeNativeHostBrowser>{
+  LocalAppBridgeNativeHostBrowser.chrome,
+  LocalAppBridgeNativeHostBrowser.edge,
+  LocalAppBridgeNativeHostBrowser.chromium,
+  LocalAppBridgeNativeHostBrowser.brave,
+  LocalAppBridgeNativeHostBrowser.firefox,
+};
+
 class LocalAppBridgeNativeHostManifest {
   const LocalAppBridgeNativeHostManifest({
     required this.hostName,
@@ -89,7 +97,8 @@ class LocalAppBridgeNativeHostPaths {
     final resolvedHome = resolveUnsandboxedHome(home: home);
     final fileName = '$hostName.json';
     if (Platform.isWindows) {
-      return File('${_windowsManifestDirectory(browser, resolvedHome)}$fileName');
+      final localAppData = home == null ? Platform.environment['LOCALAPPDATA'] : null;
+      return File('${_windowsManifestDirectory(browser, resolvedHome, localAppData)}$fileName');
     }
     return File('${_unixManifestDirectory(browser, resolvedHome)}/$fileName');
   }
@@ -133,19 +142,20 @@ class LocalAppBridgeNativeHostPaths {
   static String _windowsManifestDirectory(
     LocalAppBridgeNativeHostBrowser browser,
     String home,
+    String? localAppData,
   ) {
-    final localAppData = Platform.environment['LOCALAPPDATA'] ?? '$home\\AppData\\Local';
+    final dataDirectory = localAppData ?? '$home\\AppData\\Local';
     switch (browser) {
       case LocalAppBridgeNativeHostBrowser.firefox:
-        return '$localAppData\\local-app-extension-bridge\\Mozilla\\NativeMessagingHosts\\';
+        return '$dataDirectory\\local-app-extension-bridge\\Mozilla\\NativeMessagingHosts\\';
       case LocalAppBridgeNativeHostBrowser.edge:
-        return '$localAppData\\local-app-extension-bridge\\Edge\\NativeMessagingHosts\\';
+        return '$dataDirectory\\local-app-extension-bridge\\Edge\\NativeMessagingHosts\\';
       case LocalAppBridgeNativeHostBrowser.brave:
-        return '$localAppData\\local-app-extension-bridge\\Brave\\NativeMessagingHosts\\';
+        return '$dataDirectory\\local-app-extension-bridge\\Brave\\NativeMessagingHosts\\';
       case LocalAppBridgeNativeHostBrowser.chrome:
       case LocalAppBridgeNativeHostBrowser.chromeCanary:
       case LocalAppBridgeNativeHostBrowser.chromium:
-        return '$localAppData\\local-app-extension-bridge\\Chrome\\NativeMessagingHosts\\';
+        return '$dataDirectory\\local-app-extension-bridge\\Chrome\\NativeMessagingHosts\\';
     }
   }
 
