@@ -79,7 +79,20 @@ class LocalAppBridgeHost extends ChangeNotifier {
   String? _serverId;
   String? _publicKeyFingerprint;
   final Set<String> _dynamicTrustedContentFingerprints = <String>{};
+  final Set<String> _dynamicTrustedExtensionIds = <String>{};
   List<String> _additionalSupportedFeatures = const [];
+
+  /// Replaces runtime-trusted extension IDs, in addition to the configured
+  /// [LocalAppBridgeHostConfig.trustedExtensionIds].
+  void setTrustedExtensionIds(Iterable<String> extensionIds) {
+    _dynamicTrustedExtensionIds
+      ..clear()
+      ..addAll(
+        extensionIds
+            .map((value) => value.trim())
+            .where((value) => value.isNotEmpty),
+      );
+  }
 
   void setTrustedContentFingerprints(Iterable<String> fingerprints) {
     _dynamicTrustedContentFingerprints
@@ -795,7 +808,8 @@ class LocalAppBridgeHost extends ChangeNotifier {
     }
     final extensionId = payload['extension_id']?.toString().trim() ?? '';
     if (extensionId.isNotEmpty &&
-        _config.trustedExtensionIds.contains(extensionId)) {
+        (_config.trustedExtensionIds.contains(extensionId) ||
+            _dynamicTrustedExtensionIds.contains(extensionId))) {
       return true;
     }
     final normalizedContent = contentFingerprint.toLowerCase();
