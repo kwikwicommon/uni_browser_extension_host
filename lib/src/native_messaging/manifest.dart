@@ -3,13 +3,26 @@ import 'dart:io';
 
 import 'package:uni_browser_extension_host/src/native_messaging/state.dart';
 
-enum LocalAppBridgeNativeHostBrowser { chrome, chromeCanary, chromium, edge, brave, firefox }
+enum LocalAppBridgeNativeHostBrowser {
+  chrome,
+  chromeCanary,
+  chromium,
+  edge,
+  brave,
+  vivaldi,
+  opera,
+  arc,
+  firefox,
+}
 
 const defaultLocalAppBridgeNativeHostBrowsers = <LocalAppBridgeNativeHostBrowser>{
   LocalAppBridgeNativeHostBrowser.chrome,
   LocalAppBridgeNativeHostBrowser.edge,
   LocalAppBridgeNativeHostBrowser.chromium,
   LocalAppBridgeNativeHostBrowser.brave,
+  LocalAppBridgeNativeHostBrowser.vivaldi,
+  LocalAppBridgeNativeHostBrowser.opera,
+  LocalAppBridgeNativeHostBrowser.arc,
   LocalAppBridgeNativeHostBrowser.firefox,
 };
 
@@ -119,12 +132,19 @@ class LocalAppBridgeNativeHostPaths {
           return '$home/Library/Application Support/Microsoft Edge/NativeMessagingHosts';
         case LocalAppBridgeNativeHostBrowser.brave:
           return '$home/Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts';
+        case LocalAppBridgeNativeHostBrowser.vivaldi:
+          return '$home/Library/Application Support/Vivaldi/NativeMessagingHosts';
+        case LocalAppBridgeNativeHostBrowser.opera:
+          return '$home/Library/Application Support/com.operasoftware.Opera/NativeMessagingHosts';
+        case LocalAppBridgeNativeHostBrowser.arc:
+          return '$home/Library/Application Support/Arc/User Data/NativeMessagingHosts';
         case LocalAppBridgeNativeHostBrowser.firefox:
           return '$home/Library/Application Support/Mozilla/NativeMessagingHosts';
       }
     }
     switch (browser) {
       case LocalAppBridgeNativeHostBrowser.chrome:
+      case LocalAppBridgeNativeHostBrowser.arc: // Arc has no Linux release.
         return '$home/.config/google-chrome/NativeMessagingHosts';
       case LocalAppBridgeNativeHostBrowser.chromeCanary:
         return '$home/.config/google-chrome-unstable/NativeMessagingHosts';
@@ -134,6 +154,10 @@ class LocalAppBridgeNativeHostPaths {
         return '$home/.config/microsoft-edge/NativeMessagingHosts';
       case LocalAppBridgeNativeHostBrowser.brave:
         return '$home/.config/BraveSoftware/Brave-Browser/NativeMessagingHosts';
+      case LocalAppBridgeNativeHostBrowser.vivaldi:
+        return '$home/.config/vivaldi/NativeMessagingHosts';
+      case LocalAppBridgeNativeHostBrowser.opera:
+        return '$home/.config/opera/NativeMessagingHosts';
       case LocalAppBridgeNativeHostBrowser.firefox:
         return '$home/.mozilla/native-messaging-hosts';
     }
@@ -155,6 +179,9 @@ class LocalAppBridgeNativeHostPaths {
       case LocalAppBridgeNativeHostBrowser.chrome:
       case LocalAppBridgeNativeHostBrowser.chromeCanary:
       case LocalAppBridgeNativeHostBrowser.chromium:
+      case LocalAppBridgeNativeHostBrowser.vivaldi:
+      case LocalAppBridgeNativeHostBrowser.opera:
+      case LocalAppBridgeNativeHostBrowser.arc:
         return '$dataDirectory\\local-app-extension-bridge\\Chrome\\NativeMessagingHosts\\';
     }
   }
@@ -171,7 +198,11 @@ class LocalAppBridgeNativeHostPaths {
         return 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\$hostName';
       case LocalAppBridgeNativeHostBrowser.chromium:
         return 'HKCU\\Software\\Chromium\\NativeMessagingHosts\\$hostName';
+      // Upstream Chromium reads Chrome's key, so forks without their own key use it too.
       case LocalAppBridgeNativeHostBrowser.chrome:
+      case LocalAppBridgeNativeHostBrowser.vivaldi:
+      case LocalAppBridgeNativeHostBrowser.opera:
+      case LocalAppBridgeNativeHostBrowser.arc:
         return 'HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\$hostName';
     }
   }

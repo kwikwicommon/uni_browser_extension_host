@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -101,12 +103,9 @@ void main() {
     () async {
       final root = Directory.systemTemp.createTempSync('bridge-nm-install-');
       addTearDown(() => root.deleteSync(recursive: true));
-      final helperDir = Directory('${root.path}/helper');
-      final stateFile = File('${root.path}/state.json');
-      await stateFile.writeAsString('{"running":false}');
-      final executable = Platform.isWindows
-          ? await File('${root.path}/native-host.exe').writeAsString('fixture')
-          : null;
+      final executable = await File(
+        '${root.path}/${Platform.isWindows ? 'native-host.exe' : 'native-host'}',
+      ).writeAsString('fixture');
 
       final installer = LocalAppBridgeNativeHostInstaller(
         homeDirectory: root.path,
@@ -114,25 +113,16 @@ void main() {
           LocalAppBridgeNativeHostBrowser.chrome,
           LocalAppBridgeNativeHostBrowser.firefox,
         },
-        runProcess: (executable, arguments) async {
-          expect(
-            executable,
-            Platform.isWindows ? 'reg' : anyOf('chmod', 'xattr'),
-          );
-          return ProcessResult(0, 0, '', '');
-        },
       );
       final result = await installer.install(
         manifest: LocalAppBridgeNativeHostManifest(
           hostName: 'com.transli.bridge',
-          executablePath: executable?.path ?? '',
+          executablePath: executable.path,
           allowedChromeExtensionIds: const <String>{
             'abcdefghijklmnopabcdefghijklmnop',
           },
           allowedFirefoxExtensionIds: const <String>{'transli@kwikwi'},
         ),
-        helperDirectory: helperDir,
-        stateFile: stateFile,
       );
 
       expect(result.manifestFiles, hasLength(2));
@@ -150,12 +140,6 @@ void main() {
         'chrome-extension://abcdefghijklmnopabcdefghijklmnop/',
       ]);
       expect(result.failedBrowsers, isEmpty);
-      if (!Platform.isWindows) {
-        expect(
-          File(result.executablePath).readAsStringSync(),
-          contains(stateFile.absolute.path),
-        );
-      }
     },
   );
 
@@ -430,12 +414,84 @@ void main() {
   });
 
   test(
-    'stdio host returns live server-info from the running websocket host',
+    'compiled native host pushes server_ready and server_unavailable over stdio',
     () async {
-      final root = Directory.systemTemp.createTempSync('bridge-nm-stdio-');
-      addTearDown(() => root.deleteSync(recursive: true));
-      final stateFile = File('${root.path}/native-host-state.json');
-      final storage = MemoryLocalAppBridgeStorage();
+      final local = await Directory('.local').create(recursive: true);
+      final root = await local.createTemp('bridge-nm-native-bin-');
+      addTearDown(() async {
+        if (await root.exists()) {
+          await root.delete(recursive: true);
+        }
+      });
+
+      final binaryName = Platform.isWindows ? 'native-host.exe' : 'native-host';
+      final binaryPath = '${root.absolute.path}/$binaryName';
+      final buildResult = await Process.run(_resolveDartExecutable(), [
+        'tool/build_native_host.dart',
+        '--app-id=transli',
+        '--output=$binaryPath',
+      ]);
+      expect(
+        buildResult.exitCode,
+        0,
+        reason: 'build failed: ${buildResult.stdout}\n${buildResult.stderr}',
+      );
+      final binaryFile = File(binaryPath);
+      expect(binaryFile.existsSync(), isTrue);
+      expect(binaryFile.lengthSync(), lessThan(2 * 1024 * 1024));
+
+      final stateFile = File(
+        '${root.absolute.path}/nested/state/native-host-state.json',
+      );
+      final process = await Process.start(
+        binaryPath,
+        const <String>['chrome-extension://abcdefghijklmnopabcdefghijklmnop/'],
+        environment: <String, String>{
+          'LOCAL_APP_BRIDGE_STATE': stateFile.path,
+        },
+      );
+      var processExited = false;
+      unawaited(process.exitCode.then((_) => processExited = true));
+      addTearDown(() async {
+        if (!processExited) {
+          process.kill();
+        }
+      });
+
+      final queue = _NativeMessageQueue(process.stdout);
+      addTearDown(() async {
+        await queue.dispose();
+      });
+
+      void sendFrame(Map<String, Object?> payload) {
+        process.stdin.add(LocalAppBridgeNativeMessagingCodec.encode(payload));
+      }
+
+      sendFrame(const <String, Object?>{
+        'id': 'ping-1',
+        'type': kLocalAppBridgeMessagePing,
+        'data': <String, Object?>{},
+      });
+      final pingReply = await queue.next.timeout(const Duration(seconds: 2));
+      expect(pingReply['id'], 'ping-1');
+      expect(pingReply['success'], isTrue);
+      expect((pingReply['data'] as Map<String, dynamic>)['status'], 'ok');
+
+      sendFrame(const <String, Object?>{
+        'id': 'sub-1',
+        'type': kLocalAppBridgeMessageSubscribe,
+        'data': <String, Object?>{},
+      });
+      final subAck = await queue.next.timeout(const Duration(seconds: 2));
+      expect(subAck['id'], 'sub-1');
+      expect(subAck['success'], isTrue);
+      expect((subAck['data'] as Map<String, dynamic>)['subscribed'], isTrue);
+
+      final initialUnavailable = await queue.next.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(initialUnavailable['type'], kLocalAppBridgeEventServerUnavailable);
+
       final host = LocalAppBridgeHost(
         config: LocalAppBridgeHostConfig(
           appId: 'transli',
@@ -452,7 +508,7 @@ void main() {
             kLocalAppBridgeFeatureControlPlaneV2,
           ],
         ),
-        storage: storage,
+        storage: MemoryLocalAppBridgeStorage(),
       );
       addTearDown(() async {
         await host.resetForTesting();
@@ -460,104 +516,240 @@ void main() {
       });
 
       await host.start();
-      expect(
-        host.supportedFeatures,
-        contains(kLocalAppBridgeFeatureNativeMessaging),
-      );
-      final state = await readLocalAppBridgeNativeHostState(stateFile);
-      expect(state?.running, isTrue);
-      expect(state?.port, host.serverPort);
+      final ready1 = await queue.next.timeout(const Duration(seconds: 2));
+      expect(ready1['type'], kLocalAppBridgeEventServerReady);
+      final readyData1 = ready1['data'] as Map<String, dynamic>;
+      expect(readyData1['app_id'], 'transli');
+      expect(readyData1['port'], host.serverPort);
+      expect(readyData1['ws_url'], 'ws://127.0.0.1:${host.serverPort}/ws');
+      expect(readyData1['auth_challenge'], isNotEmpty);
+      expect(readyData1['public_key_fingerprint'], isNotEmpty);
 
-      final info = await _readServerInfo(host.serverPort!);
-      final stdio = LocalAppBridgeNativeMessagingStdioHost(
-        stateFile: stateFile,
-        fetchServerInfo: (port) async {
-          expect(port, host.serverPort);
-          return info;
-        },
-        clock: () => DateTime.utc(2026, 1, 2, 3, 4, 5),
-      );
-      final reply = await stdio.handle(<String, dynamic>{
-        'id': 'nm-1',
+      sendFrame(const <String, Object?>{
+        'id': 'info-1',
         'type': kLocalAppBridgeMessageServerInfo,
-        'data': <String, dynamic>{},
+        'data': <String, Object?>{},
       });
-      expect(reply['success'], isTrue);
-      expect(reply['id'], 'nm-1');
+      final infoReply = await queue.next.timeout(const Duration(seconds: 2));
+      expect(infoReply['id'], 'info-1');
+      expect(infoReply['success'], isTrue);
       expect(
-        (reply['data'] as Map<String, Object?>)['ws_url'],
-        'ws://127.0.0.1:${host.serverPort}/ws',
+        (infoReply['data'] as Map<String, dynamic>)['port'],
+        host.serverPort,
+      );
+
+      await host.stop();
+      final unavailableAfterStop = await queue.next.timeout(
+        const Duration(seconds: 2),
       );
       expect(
-        (reply['data'] as Map<String, Object?>)['native_host_name'],
-        'com.transli.bridge',
+        unavailableAfterStop['type'],
+        kLocalAppBridgeEventServerUnavailable,
       );
+
+      await host.start();
+      final ready2 = await queue.next.timeout(const Duration(seconds: 2));
+      expect(ready2['type'], kLocalAppBridgeEventServerReady);
+      expect(
+        (ready2['data'] as Map<String, dynamic>)['port'],
+        host.serverPort,
+      );
+
+      await process.stdin.close();
+      final exitCode = await process.exitCode.timeout(
+        const Duration(seconds: 2),
+      );
+      expect(exitCode, 0);
     },
   );
 
   test(
-    'stdio host rejects discovery from a different app at a stale port',
+    'compiled native host rejects discovery from a different app at a stale port',
     () async {
-      final local = Directory('.local')..createSync(recursive: true);
-      final root = local.createTempSync('bridge-nm-stale-');
-      addTearDown(() => root.deleteSync(recursive: true));
-      final stateFile = File('${root.path}/native-host-state.json');
+      final local = await Directory('.local').create(recursive: true);
+      final root = await local.createTemp('bridge-nm-mismatch-');
+      addTearDown(() async {
+        if (await root.exists()) {
+          await root.delete(recursive: true);
+        }
+      });
+
+      final binaryName = Platform.isWindows ? 'native-host.exe' : 'native-host';
+      final binaryPath = '${root.absolute.path}/$binaryName';
+      final buildResult = await Process.run(_resolveDartExecutable(), [
+        'tool/build_native_host.dart',
+        '--app-id=transli',
+        '--output=$binaryPath',
+      ]);
+      expect(buildResult.exitCode, 0);
+
+      final fakeServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => fakeServer.close(force: true));
+      fakeServer.listen((request) async {
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(jsonEncode({'app_id': 'other-app'}));
+        await request.response.close();
+      });
+
+      final stateFile = File('${root.absolute.path}/native-host-state.json');
       await writeLocalAppBridgeNativeHostState(
         stateFile,
-        const LocalAppBridgeNativeHostState(
+        LocalAppBridgeNativeHostState(
           running: true,
           appId: 'transli',
           serverName: 'Transli Desktop',
           protocolVersion: kLocalAppBridgeProtocolVersion,
-          port: 14755,
+          port: fakeServer.port,
         ),
       );
-      final stdio = LocalAppBridgeNativeMessagingStdioHost(
-        stateFile: stateFile,
-        fetchServerInfo: (_) async => {'app_id': 'other-app'},
-      );
-      final reply = await stdio.handle(const {
-        'type': kLocalAppBridgeMessageServerInfo,
+
+      final process = await Process.start(binaryPath, <String>[stateFile.path]);
+      addTearDown(() => process.kill());
+      final queue = _NativeMessageQueue(process.stdout);
+      addTearDown(() async {
+        await queue.dispose();
       });
+
+      process.stdin.add(
+        LocalAppBridgeNativeMessagingCodec.encode(const <String, Object?>{
+          'id': 'info-mismatch',
+          'type': kLocalAppBridgeMessageServerInfo,
+          'data': <String, Object?>{},
+        }),
+      );
+      final reply = await queue.next.timeout(const Duration(seconds: 2));
+      expect(reply['id'], 'info-mismatch');
       expect(reply['success'], isFalse);
       expect(reply['error'], 'server_info_unavailable');
+
+      await process.stdin.close();
+      expect(
+        await process.exitCode.timeout(const Duration(seconds: 2)),
+        0,
+      );
     },
   );
 
   test(
-    'stdio host reports app_not_running when the state file is idle',
+    'compiled macOS native host --unregister-owned-installation removes only owned manifests',
     () async {
-      final root = Directory.systemTemp.createTempSync('bridge-nm-idle-');
-      addTearDown(() => root.deleteSync(recursive: true));
-      final stateFile = File('${root.path}/native-host-state.json');
-      await writeLocalAppBridgeNativeHostState(
-        stateFile,
-        const LocalAppBridgeNativeHostState(
-          running: false,
-          appId: 'transli',
-          serverName: 'Transli Desktop',
-          protocolVersion: kLocalAppBridgeProtocolVersion,
-        ),
-      );
-      final stdio = LocalAppBridgeNativeMessagingStdioHost(
-        stateFile: stateFile,
-      );
-      final reply = await stdio.handle(const <String, dynamic>{
-        'id': 'nm-2',
-        'type': kLocalAppBridgeMessageServerInfo,
+      final local = await Directory('.local').create(recursive: true);
+      final root = await local.createTemp('bridge-nm-macos-unregister-');
+      addTearDown(() async {
+        if (await root.exists()) {
+          await root.delete(recursive: true);
+        }
       });
-      expect(reply['success'], isFalse);
-      expect(reply['error'], 'app_not_running');
+
+      final binaryPath = '${root.absolute.path}/native-host';
+      final buildResult = await Process.run(_resolveDartExecutable(), [
+        'tool/build_native_host.dart',
+        '--app-id=transli',
+        '--output=$binaryPath',
+        '--macos-app-group-key=TransliNativeHostAppGroup',
+        '--macos-sandbox-key=TransliAppSandbox',
+      ]);
+      expect(
+        buildResult.exitCode,
+        0,
+        reason: 'build failed: ${buildResult.stdout}\n${buildResult.stderr}',
+      );
+      expect(File(binaryPath).lengthSync(), lessThan(2 * 1024 * 1024));
+
+      const hostName = 'com.transli.bridge';
+      final manifests = {
+        for (final browser in defaultLocalAppBridgeNativeHostBrowsers)
+          browser: LocalAppBridgeNativeHostPaths.manifestFile(
+            browser: browser,
+            hostName: hostName,
+            home: root.absolute.path,
+          ),
+      };
+      final ownPath = File(binaryPath).resolveSymbolicLinksSync();
+      for (final MapEntry(key: browser, value: file) in manifests.entries) {
+        await file.parent.create(recursive: true);
+        await file.writeAsString(
+          jsonEncode({
+            'name': hostName,
+            'path': browser == LocalAppBridgeNativeHostBrowser.edge
+                ? '/Applications/Other.app/Contents/MacOS/native-host'
+                : ownPath,
+          }),
+        );
+      }
+
+      final result = await Process.run(
+        binaryPath,
+        const <String>['--unregister-owned-installation'],
+        environment: <String, String>{'HOME': root.absolute.path},
+      );
+      expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+      expect(
+        manifests.keys.where((browser) => manifests[browser]!.existsSync()),
+        [LocalAppBridgeNativeHostBrowser.edge],
+      );
     },
+    skip: !Platform.isMacOS,
   );
 }
 
-Future<Map<String, Object?>> _readServerInfo(int port) async {
-  final request = await HttpClient().getUrl(
-    Uri.parse('http://127.0.0.1:$port/server-info'),
-  );
-  final response = await request.close();
-  return Map<String, Object?>.from(
-    jsonDecode(await utf8.decodeStream(response)) as Map<dynamic, dynamic>,
-  );
+class _NativeMessageQueue {
+  _NativeMessageQueue(Stream<List<int>> stdoutStream) {
+    final reader = LocalAppBridgeNativeMessagingReader();
+    _subscription = stdoutStream.listen(
+      (chunk) {
+        for (final message in reader.add(chunk)) {
+          if (_waiters.isNotEmpty) {
+            _waiters.removeFirst().complete(message);
+          } else {
+            _buffered.addLast(message);
+          }
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        while (_waiters.isNotEmpty) {
+          _waiters.removeFirst().completeError(error, stackTrace);
+        }
+      },
+      onDone: () {
+        while (_waiters.isNotEmpty) {
+          _waiters.removeFirst().completeError(
+            StateError('Native host stdout closed before receiving message.'),
+          );
+        }
+      },
+    );
+  }
+
+  late final StreamSubscription<List<int>> _subscription;
+  final Queue<Map<String, dynamic>> _buffered = Queue<Map<String, dynamic>>();
+  final Queue<Completer<Map<String, dynamic>>> _waiters =
+      Queue<Completer<Map<String, dynamic>>>();
+
+  Future<Map<String, dynamic>> get next {
+    if (_buffered.isNotEmpty) {
+      return Future<Map<String, dynamic>>.value(_buffered.removeFirst());
+    }
+    final completer = Completer<Map<String, dynamic>>();
+    _waiters.addLast(completer);
+    return completer.future;
+  }
+
+  Future<void> dispose() => _subscription.cancel();
+}
+
+String _resolveDartExecutable() {
+  final flutterRoot = Platform.environment['FLUTTER_ROOT'];
+  if (flutterRoot != null && flutterRoot.isNotEmpty) {
+    final exeName = Platform.isWindows ? 'dart.exe' : 'dart';
+    final candidate = File('$flutterRoot/bin/cache/dart-sdk/bin/$exeName');
+    if (candidate.existsSync()) {
+      return candidate.path;
+    }
+  }
+  final resolvedName = File(Platform.resolvedExecutable).uri.pathSegments.last;
+  if (resolvedName == 'dart' || resolvedName == 'dart.exe') {
+    return Platform.resolvedExecutable;
+  }
+  return 'dart';
 }

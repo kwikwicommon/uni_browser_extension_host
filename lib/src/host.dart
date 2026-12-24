@@ -1063,7 +1063,6 @@ class LocalAppBridgeHost extends ChangeNotifier {
     if (_config.restrictChromeExtensionOrigins && allowedChromeIds.isEmpty) {
       return;
     }
-    final helperDirectory = nativeHostStateFile.parent;
     final LocalAppBridgeNativeHostInstallResult result;
     try {
       result =
@@ -1078,8 +1077,6 @@ class LocalAppBridgeHost extends ChangeNotifier {
               allowedChromeExtensionIds: allowedChromeIds,
               allowedFirefoxExtensionIds: _config.allowedFirefoxExtensionIds,
             ),
-            helperDirectory: helperDirectory,
-            stateFile: nativeHostStateFile,
           );
     } catch (_) {
       _publishNativeMessagingStatus(
