@@ -104,16 +104,6 @@ class LocalAppBridgeHost extends ChangeNotifier {
       );
   }
 
-  void setTrustedExtensionIds(Iterable<String> extensionIds) {
-    _dynamicTrustedExtensionIds
-      ..clear()
-      ..addAll(
-        extensionIds
-            .map((value) => value.trim())
-            .where((value) => value.isNotEmpty),
-      );
-  }
-
   LocalAppBridgeStatus get status => _status;
   bool get isConnected => _status.isConnected;
   bool get isInitialized => _isInitialized;
