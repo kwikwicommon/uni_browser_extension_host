@@ -5,7 +5,11 @@ const String kLocalAppBridgeMessagePing = 'ping';
 const String kLocalAppBridgeMessageStatus = 'status';
 const String kLocalAppBridgeMessageExtensionStatus = 'extension_status';
 const String kLocalAppBridgeMessageServerInfo = 'server_info';
+const String kLocalAppBridgeMessageSubscribe = 'subscribe';
 const String kLocalAppBridgeMessageImageOcr = 'image_ocr';
+
+const String kLocalAppBridgeEventServerReady = 'server_ready';
+const String kLocalAppBridgeEventServerUnavailable = 'server_unavailable';
 
 const String kLocalAppBridgeFeaturePing = 'ping';
 const String kLocalAppBridgeFeatureStatus = 'status';

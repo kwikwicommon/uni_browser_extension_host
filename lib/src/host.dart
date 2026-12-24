@@ -82,6 +82,18 @@ class LocalAppBridgeHost extends ChangeNotifier {
   final Set<String> _dynamicTrustedExtensionIds = <String>{};
   List<String> _additionalSupportedFeatures = const [];
 
+  /// Replaces runtime-trusted extension IDs, in addition to the configured
+  /// [LocalAppBridgeHostConfig.trustedExtensionIds].
+  void setTrustedExtensionIds(Iterable<String> extensionIds) {
+    _dynamicTrustedExtensionIds
+      ..clear()
+      ..addAll(
+        extensionIds
+            .map((value) => value.trim())
+            .where((value) => value.isNotEmpty),
+      );
+  }
+
   void setTrustedContentFingerprints(Iterable<String> fingerprints) {
     _dynamicTrustedContentFingerprints
       ..clear()
@@ -1104,7 +1116,6 @@ class LocalAppBridgeHost extends ChangeNotifier {
     if (_config.restrictChromeExtensionOrigins && allowedChromeIds.isEmpty) {
       return;
     }
-    final helperDirectory = nativeHostStateFile.parent;
     final LocalAppBridgeNativeHostInstallResult result;
     try {
       result =
@@ -1119,8 +1130,6 @@ class LocalAppBridgeHost extends ChangeNotifier {
               allowedChromeExtensionIds: allowedChromeIds,
               allowedFirefoxExtensionIds: _config.allowedFirefoxExtensionIds,
             ),
-            helperDirectory: helperDirectory,
-            stateFile: nativeHostStateFile,
           );
     } catch (_) {
       _publishNativeMessagingStatus(
