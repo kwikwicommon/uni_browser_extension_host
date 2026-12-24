@@ -79,6 +79,7 @@ class LocalAppBridgeHost extends ChangeNotifier {
   String? _serverId;
   String? _publicKeyFingerprint;
   final Set<String> _dynamicTrustedContentFingerprints = <String>{};
+  final Set<String> _dynamicTrustedExtensionIds = <String>{};
   List<String> _additionalSupportedFeatures = const [];
 
   void setTrustedContentFingerprints(Iterable<String> fingerprints) {
@@ -87,6 +88,16 @@ class LocalAppBridgeHost extends ChangeNotifier {
       ..addAll(
         fingerprints
             .map((value) => value.trim().toLowerCase())
+            .where((value) => value.isNotEmpty),
+      );
+  }
+
+  void setTrustedExtensionIds(Iterable<String> extensionIds) {
+    _dynamicTrustedExtensionIds
+      ..clear()
+      ..addAll(
+        extensionIds
+            .map((value) => value.trim())
             .where((value) => value.isNotEmpty),
       );
   }
@@ -308,14 +319,28 @@ class LocalAppBridgeHost extends ChangeNotifier {
   Future<void> _ensureIdentity() async {
     _serverId = await _readOrCreateIdentity(
       _config.identityPrefix + _serverIdKey,
+      fallback: _serverId,
     );
     _publicKeyFingerprint = await _readOrCreateIdentity(
       _config.identityPrefix + _publicKeyFingerprintKey,
+      fallback: _publicKeyFingerprint,
     );
   }
 
-  Future<String> _readOrCreateIdentity(String key) async {
-    final stored = await _storage.read(key);
+  Future<String> _readOrCreateIdentity(String key, {String? fallback}) async {
+    String? stored;
+    try {
+      stored = await _storage.read(key);
+    } catch (_) {
+      // Never overwrite persisted server identity on a transient storage read failure.
+      if (fallback != null && fallback.trim().isNotEmpty) {
+        return fallback.trim();
+      }
+      final bytes = List<int>.generate(32, (_) => _random.nextInt(256));
+      return bytes
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+          .join();
+    }
     if (stored != null && stored.trim().isNotEmpty) {
       return stored.trim();
     }
@@ -323,7 +348,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
     final value = bytes
         .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
         .join();
-    await _storage.write(key, value);
+    try {
+      await _storage.write(key, value);
+    } catch (_) {}
     return value;
   }
 
@@ -488,12 +515,31 @@ class LocalAppBridgeHost extends ChangeNotifier {
           _reply(socket, id, LocalAppBridgeReply.fail('unsupported_message'));
           return;
         }
+        final applicationPayload = Map<String, dynamic>.from(payload);
+        if (payload.containsKey('extension_id') ||
+            payload.containsKey('extension_uuid')) {
+          final extension = client.extension;
+          final timestamp = payload['timestamp'];
+          if (extension == null ||
+              payload['extension_id'] != extension.extensionId ||
+              payload['extension_uuid'] != extension.extensionUuid ||
+              timestamp is! int ||
+              timestamp < 0 ||
+              timestamp > 9007199254740991) {
+            _reply(socket, id, LocalAppBridgeReply.fail('invalid_request'));
+            return;
+          }
+          // Identity is taken from the authenticated session, not RPC data.
+          applicationPayload.remove('extension_id');
+          applicationPayload.remove('extension_uuid');
+          applicationPayload.remove('timestamp');
+        }
         try {
           final reply = await handler(
             LocalAppBridgeRequest(
               id: id,
               type: type,
-              data: payload,
+              data: applicationPayload,
               extension: client.extension,
             ),
           );
@@ -795,7 +841,8 @@ class LocalAppBridgeHost extends ChangeNotifier {
     }
     final extensionId = payload['extension_id']?.toString().trim() ?? '';
     if (extensionId.isNotEmpty &&
-        _config.trustedExtensionIds.contains(extensionId)) {
+        (_config.trustedExtensionIds.contains(extensionId) ||
+            _dynamicTrustedExtensionIds.contains(extensionId))) {
       return true;
     }
     final normalizedContent = contentFingerprint.toLowerCase();
@@ -904,7 +951,12 @@ class LocalAppBridgeHost extends ChangeNotifier {
   }
 
   Future<Map<String, String>?> _readPairingRecord(String extensionUuid) async {
-    final raw = await _storage.read('${_config.pairingPrefix}$extensionUuid');
+    final String? raw;
+    try {
+      raw = await _storage.read('${_config.pairingPrefix}$extensionUuid');
+    } catch (_) {
+      return null;
+    }
     if (raw == null || raw.isEmpty) {
       return null;
     }
@@ -1043,6 +1095,9 @@ class LocalAppBridgeHost extends ChangeNotifier {
     }
     final allowedChromeIds = <String>{
       ..._config.allowedChromeExtensionIds,
+      ..._dynamicTrustedExtensionIds.where(
+        (id) => RegExp(r'^[a-p]{32}$').hasMatch(id),
+      ),
       if (!_config.restrictChromeExtensionOrigins)
         ...await _readAllowedChromeIds(),
     };

@@ -15,10 +15,7 @@ Future<void> main(List<String> args) async {
       args.length == 1 &&
       args.single == '--unregister-owned-installation') {
     await LocalAppBridgeNativeHostInstaller(
-      browsers: const {
-        LocalAppBridgeNativeHostBrowser.chrome,
-        LocalAppBridgeNativeHostBrowser.edge,
-      },
+      browsers: defaultLocalAppBridgeNativeHostBrowsers,
     ).uninstallOwnedWindowsRegistration(
       hostName: defaultLocalAppBridgeNativeHostName(bundledAppId),
       executablePath: Platform.resolvedExecutable,

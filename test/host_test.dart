@@ -61,9 +61,9 @@ void main() {
       Uri.parse('http://127.0.0.1:${host.serverPort}/server-info'),
     );
     final httpResponse = await response.close();
-    final body =
-        jsonDecode(await utf8.decodeStream(httpResponse))
-            as Map<String, dynamic>;
+    final body = jsonDecode(
+      await utf8.decodeStream(httpResponse),
+    ) as Map<String, dynamic>;
 
     expect(httpResponse.statusCode, HttpStatus.ok);
     expect(body['app_id'], 'transli');
@@ -74,6 +74,57 @@ void main() {
       (body['supported_features'] as List<dynamic>),
       contains('apple_ocr'),
     );
+  });
+
+  test('separates authenticated transport identity from RPC data', () async {
+    const uuid = '11111111-2222-4333-8444-555555555555';
+    final received = <Map<String, dynamic>>[];
+    host.registerHandler('config_report', (request) async {
+      expect(request.extension?.extensionUuid, uuid);
+      received.add(request.data);
+      return LocalAppBridgeReply.ok();
+    });
+    host.authorizeNextPairing();
+    await host.start();
+    final info = await _readServerInfo(host.serverPort!);
+    final socket = await _connectExtension(info);
+    final replies = _replyQueue(socket);
+    addTearDown(() async {
+      await replies.close();
+      await socket.close();
+    });
+    final metadata = <String, Object?>{
+      'extension_id': 'transli-webex',
+      'extension_uuid': uuid,
+      'timestamp': now.millisecondsSinceEpoch,
+    };
+    Future<Map<String, dynamic>> report(String id, Map<String, Object?> data) =>
+        _roundTrip(socket, replies, {
+          'id': id,
+          'type': 'config_report',
+          'data': data,
+        });
+    final guest = await report('guest', {...metadata, 'version': 1});
+    expect(guest['error'], 'unauthenticated');
+    final auth = await _authenticate(host, socket, replies, uuid: uuid);
+    expect(auth['success'], isTrue);
+    final accepted = await report('accepted', {...metadata, 'version': 1});
+    expect(accepted['success'], isTrue);
+    expect(received.single, {'version': 1});
+    final invalid = [
+      {...metadata, 'extension_id': 'another-extension'},
+      {...metadata, 'extension_uuid': 'another-instance'},
+      {...metadata, 'timestamp': -1},
+      {...metadata, 'timestamp': 'invalid'},
+    ];
+    for (var index = 0; index < invalid.length; index++) {
+      final rejected = await report('invalid-$index', invalid[index]);
+      expect(rejected['error'], 'invalid_request');
+    }
+    expect(received.length, 1);
+    final bare = await report('bare', {'version': 2, 'timestamp': 7});
+    expect(bare['success'], isTrue);
+    expect(received.last, {'version': 2, 'timestamp': 7});
   });
 
   test('allows chrome-extension CORS on server-info', () async {
@@ -521,9 +572,9 @@ void main() {
         'chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef',
       );
       final httpResponse = await request.close();
-      final info =
-          jsonDecode(await utf8.decodeStream(httpResponse))
-              as Map<String, dynamic>;
+      final info = jsonDecode(
+        await utf8.decodeStream(httpResponse),
+      ) as Map<String, dynamic>;
 
       final socket = await WebSocket.connect(
         info['ws_url'] as String,
@@ -853,6 +904,162 @@ void main() {
       expect(accepted['success'], isTrue);
     },
   );
+
+  test(
+    'setTrustedExtensionIds permits automatic pairing across content changes',
+    () async {
+      const trustedId = 'abcdefghijklmnopqrstuvwxyzabcdef';
+      const untrustedId = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+      final autoHost = LocalAppBridgeHost(
+        config: const LocalAppBridgeHostConfig(
+          appId: 'vget',
+          serverName: 'VGet Desktop',
+          portStart: 14586,
+          portEnd: 14600,
+          trustedExtensionIds: <String>{},
+          trustedContentFingerprints: <String>{},
+          automaticPairingEnabled: true,
+        ),
+        storage: MemoryLocalAppBridgeStorage(),
+      );
+      autoHost.setTrustedExtensionIds(<String>{trustedId});
+      await autoHost.start();
+      addTearDown(() async {
+        await autoHost.resetForTesting();
+        autoHost.dispose();
+      });
+
+      final info = await _readServerInfo(autoHost.serverPort!);
+      const token = 'token-one-token-two';
+      const uuid = '44444444-5555-4666-8777-888888888888';
+
+      final untrustedSocket = await WebSocket.connect(
+        info['ws_url'] as String,
+        headers: const <String, dynamic>{'Origin': 'chrome-extension://$untrustedId'},
+      );
+      final untrustedReplies = _replyQueue(untrustedSocket);
+      addTearDown(() async {
+        await untrustedReplies.close();
+        await untrustedSocket.close();
+      });
+      final untrustedResponse = Hmac(sha256, utf8.encode(token))
+          .convert(utf8.encode('${info['auth_challenge']}:$uuid:$untrustedId'))
+          .toString();
+      final rejected = await _roundTrip(untrustedSocket, untrustedReplies, <String, Object?>{
+        'id': 'untrusted-id',
+        'type': 'auth',
+        'data': <String, Object?>{
+          'extension_id': untrustedId,
+          'extension_uuid': uuid,
+          'auth_mode': 'register',
+          'token': token,
+          'response': untrustedResponse,
+          'manifest_fingerprint': 'a' * 64,
+          'content_fingerprint': 'f' * 64,
+        },
+        'timestamp': DateTime.now().toUtc().toIso8601String(),
+      });
+      expect(rejected['success'], isFalse);
+      expect(rejected['error'], 'pairing_authorization_required');
+
+      final trustedSocket = await WebSocket.connect(
+        info['ws_url'] as String,
+        headers: const <String, dynamic>{'Origin': 'chrome-extension://$trustedId'},
+      );
+      final trustedReplies = _replyQueue(trustedSocket);
+      addTearDown(() async {
+        await trustedReplies.close();
+        await trustedSocket.close();
+      });
+      final secondInfo = await _readServerInfo(autoHost.serverPort!);
+      final trustedResponse = Hmac(sha256, utf8.encode(token))
+          .convert(
+            utf8.encode('${secondInfo['auth_challenge']}:$uuid:$trustedId'),
+          )
+          .toString();
+      final accepted = await _roundTrip(trustedSocket, trustedReplies, <String, Object?>{
+        'id': 'trusted-id',
+        'type': 'auth',
+        'data': <String, Object?>{
+          'extension_id': trustedId,
+          'extension_uuid': uuid,
+          'auth_mode': 'register',
+          'token': token,
+          'response': trustedResponse,
+          'manifest_fingerprint': 'a' * 64,
+          'content_fingerprint': 'f' * 64,
+        },
+        'timestamp': DateTime.now().toUtc().toIso8601String(),
+      });
+      expect(accepted['success'], isTrue);
+    },
+  );
+
+  test(
+    'transient storage read failure does not overwrite persisted server identity',
+    () async {
+      final flakyStorage = _FlakyReadStorage(
+        initialValues: const <String, String>{
+          'extension_identity:v1:server_id': 'persisted-server-id',
+          'extension_identity:v1:public_key_fingerprint': 'persisted-pubkey',
+        },
+      );
+      final resilientHost = LocalAppBridgeHost(
+        config: const LocalAppBridgeHostConfig(
+          appId: 'vget',
+          serverName: 'VGet Desktop',
+          portStart: 14601,
+          portEnd: 14615,
+        ),
+        storage: flakyStorage,
+      );
+      addTearDown(() async {
+        await resilientHost.resetForTesting();
+        resilientHost.dispose();
+      });
+
+      flakyStorage.throwOnRead = true;
+      await resilientHost.start();
+      expect(resilientHost.isInitialized, isTrue);
+      expect(flakyStorage.writes, 0);
+      expect(
+        flakyStorage.snapshot['extension_identity:v1:server_id'],
+        'persisted-server-id',
+      );
+      expect(
+        flakyStorage.snapshot['extension_identity:v1:public_key_fingerprint'],
+        'persisted-pubkey',
+      );
+
+      await resilientHost.stop();
+      flakyStorage.throwOnRead = false;
+      await resilientHost.start();
+      final info = await _readServerInfo(resilientHost.serverPort!);
+      expect(info['server_id'], 'persisted-server-id');
+      expect(info['public_key_fingerprint'], 'persisted-pubkey');
+    },
+  );
+}
+
+class _FlakyReadStorage extends MemoryLocalAppBridgeStorage {
+  _FlakyReadStorage({super.initialValues});
+
+  bool throwOnRead = false;
+  int writes = 0;
+
+  @override
+  Future<String?> read(String key) async {
+    if (throwOnRead) {
+      throw StateError('transient storage failure');
+    }
+    return super.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    writes += 1;
+    await super.write(key, value);
+  }
 }
 
 Future<WebSocket> _connectExtension(
