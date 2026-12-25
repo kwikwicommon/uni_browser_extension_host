@@ -26,13 +26,13 @@ class LocalAppBridgeNativeHostInstaller {
     this.browsers = defaultLocalAppBridgeNativeHostBrowsers,
     LocalAppBridgeProcessRunner? runProcess,
     bool Function(String registryKey, String manifestPath)? removeWindowsRegistration,
-  }) : _runProcess = runProcess ?? Process.run,
+  }) : _runProcess = runProcess,
        _removeWindowsRegistration =
            removeWindowsRegistration ?? removeWindowsRegistryManifestIfOwned;
 
   final String? homeDirectory;
   final Set<LocalAppBridgeNativeHostBrowser> browsers;
-  final LocalAppBridgeProcessRunner _runProcess;
+  final LocalAppBridgeProcessRunner? _runProcess;
   final bool Function(String registryKey, String manifestPath) _removeWindowsRegistration;
 
   Future<LocalAppBridgeNativeHostInstallResult> install({
@@ -69,7 +69,10 @@ class LocalAppBridgeNativeHostInstaller {
         final encoded = encodeLocalAppBridgeNativeHostManifest(payload);
         if (Platform.isWindows || Platform.isMacOS) {
           await _withManifestLock(file, () async {
-            await writeFileAtomically(file, encoded);
+            if (!Platform.isWindows ||
+                !await _windowsManifestMatches(file, encoded)) {
+              await writeFileAtomically(file, encoded);
+            }
             if (Platform.isWindows) {
               await _registerWindowsHost(browser, resolved.hostName, file);
             }
@@ -208,19 +211,49 @@ class LocalAppBridgeNativeHostInstaller {
     return executable.path;
   }
 
+  Future<bool> _windowsManifestMatches(File file, String encoded) async {
+    try {
+      final type = await FileSystemEntity.type(file.path, followLinks: false);
+      if (type != FileSystemEntityType.file) return false;
+      final expected = utf8.encode(encoded);
+      final handle = await file.open();
+      try {
+        if (await handle.length() != expected.length) return false;
+        // Bound the read even if another writer grows the file after the check.
+        final bytes = await handle.read(expected.length + 1);
+        if (bytes.length != expected.length) return false;
+        for (var i = 0; i < expected.length; i++) {
+          if (bytes[i] != expected[i]) return false;
+        }
+        return true;
+      } finally {
+        await handle.close();
+      }
+    } on FileSystemException {
+      return false;
+    }
+  }
+
   Future<void> _registerWindowsHost(
     LocalAppBridgeNativeHostBrowser browser,
     String hostName,
     File manifestFile,
   ) async {
-    final result = await _runProcess('reg', <String>[
+    final key = LocalAppBridgeNativeHostPaths.windowsRegistryKey(browser, hostName);
+    final path = manifestFile.absolute.path;
+    // Keep injected runners independent of the current user's registry.
+    if (_runProcess == null && windowsRegistryManifestMatches(key, path)) {
+      return;
+    }
+    final LocalAppBridgeProcessRunner run = _runProcess ?? Process.run;
+    final result = await run('reg', <String>[
       'add',
-      LocalAppBridgeNativeHostPaths.windowsRegistryKey(browser, hostName),
+      key,
       '/ve',
       '/t',
       'REG_SZ',
       '/d',
-      manifestFile.absolute.path,
+      path,
       '/f',
     ]);
     if (result.exitCode != 0) {

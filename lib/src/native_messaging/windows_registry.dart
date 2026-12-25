@@ -13,7 +13,22 @@ String normalizeWindowsManifestPath(String path) =>
 bool removeWindowsRegistryManifestIfOwned(
   String registryKey,
   String manifestPath,
-) {
+) => _matchManifest(registryKey, manifestPath, remove: true);
+
+bool windowsRegistryManifestMatches(String registryKey, String manifestPath) {
+  try {
+    return _matchManifest(registryKey, manifestPath, remove: false);
+  } on ArgumentError {
+    // A missing native binding must not prevent registration via reg.exe.
+    return false;
+  }
+}
+
+bool _matchManifest(
+  String registryKey,
+  String manifestPath, {
+  required bool remove,
+}) {
   const root = 'HKCU\\';
   if (!registryKey.startsWith(root)) return false;
   final registry = DynamicLibrary.open('advapi32.dll');
@@ -54,7 +69,8 @@ bool removeWindowsRegistryManifestIfOwned(
     final subKey = registryKey
         .substring(root.length)
         .toNativeUtf16(allocator: arena);
-    if (openKey(_currentUser, subKey, 0, _queryValue | _setValue, key) != 0) {
+    final access = remove ? _queryValue | _setValue : _queryValue;
+    if (openKey(_currentUser, subKey, 0, access, key) != 0) {
       return false;
     }
     try {
@@ -71,6 +87,8 @@ bool removeWindowsRegistryManifestIfOwned(
       }
       final count = length.value ~/ 2;
       final characters = bytes.cast<Uint16>();
+      // Repair unterminated REG_SZ data on install, even if the path matches.
+      if (!remove && characters[count - 1] != 0) return false;
       final value = characters.cast<Utf16>().toDartString(
         length: characters[count - 1] == 0 ? count - 1 : count,
       );
@@ -78,7 +96,7 @@ bool removeWindowsRegistryManifestIfOwned(
           normalizeWindowsManifestPath(manifestPath)) {
         return false;
       }
-      return deleteValue(key.value, nullptr) == 0;
+      return !remove || deleteValue(key.value, nullptr) == 0;
     } finally {
       closeKey(key.value);
     }
